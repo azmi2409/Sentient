@@ -82,10 +82,15 @@ _ASSISTANT_ACTION_CLAIM: dict[str, re.Pattern] = {
     )
     for kind, verbs in _CLAIM_VERBS.items()
 }
+# the gap between a negation/hypothetical and the verb: a dot only ends it at a sentence boundary, so
+# "nothing about Node.js 3.5 setup exists or was saved" still reads as a negation (#495 review)
+_CLAIM_GAP = r"(?:[^.!?]|\.(?!\s|$)){0,50}"
 _NEGATED_ACTION_CLAIM: dict[str, re.Pattern] = {
     kind: re.compile(
-        # also U+2019 (the curly apostrophe): a model writing one must not read as a completed claim (#492 review)
-        rf"\b(?:not|didn['\u2019]t|hasn['\u2019]t|wasn['\u2019]t|haven['\u2019]t|never|nothing)\b[^.!?]{{0,50}}\b(?:{verbs})\b",
+        # also U+2019 (the curly apostrophe): a model writing one must not read as a completed claim (#492 review);
+        # "no"/"none"/"zero" count too: "No email was sent." is not a claim that one was (#495 review)
+        rf"\b(?:not|didn['\u2019]t|hasn['\u2019]t|wasn['\u2019]t|haven['\u2019]t|never|nothing|none|no|zero)\b"
+        rf"{_CLAIM_GAP}\b(?:{verbs})\b",
         re.I,
     )
     for kind, verbs in _CLAIM_VERBS.items()
@@ -99,7 +104,7 @@ _OTHER_PERSON_ACTION_CLAIM: dict[str, re.Pattern] = {
     for kind, verbs in _CLAIM_VERBS.items()
 }
 _HYPOTHETICAL_ACTION_CLAIM: dict[str, re.Pattern] = {
-    kind: re.compile(rf"\b(?:if|would|could|might|may)\b[^.!?]{{0,50}}\b(?:{verbs})\b", re.I)
+    kind: re.compile(rf"\b(?:if|would|could|might|may)\b{_CLAIM_GAP}\b(?:{verbs})\b", re.I)
     for kind, verbs in _CLAIM_VERBS.items()
 }
 # nouns that name the kind in a claim ("sent the email"): shared verbs ("sent" is email and message, "created"
@@ -143,6 +148,11 @@ _FILE_EXTENSIONS = (
 _FILE_NAME = re.compile(rf"\b[a-z0-9][a-zA-Z0-9_~.-]*\.(?:{_FILE_EXTENSIONS})\b")
 _FILE_WORD = re.compile(r"\bfile\b", re.I)
 _SAVED_TO = re.compile(r"\b(?:saved|wrote|written|stored)\s+to\b", re.I)
+# "saved to memory" is a memory claim (#526), not a file claim: the memory check owns it, so the
+# "saved to" file namer must not also fire on it (#495 review)
+_SAVED_TO_MEMORY = re.compile(
+    r"\b(?:saved|wrote|written|stored)\s+(?:to|in|into)\s+(?:my\s+|your\s+)?memor(?:y|ies)\b", re.I
+)
 
 
 def _names_action(kind: str, claim_text: str) -> bool:
@@ -159,7 +169,9 @@ def _names_action(kind: str, claim_text: str) -> bool:
         )
     if kind == "file":
         return bool(
-            _FILE_WORD.search(claim_text) or _SAVED_TO.search(claim_text) or _FILE_NAME.search(claim_text)
+            _FILE_WORD.search(claim_text)
+            or _FILE_NAME.search(claim_text)
+            or (_SAVED_TO.search(claim_text) and not _SAVED_TO_MEMORY.search(claim_text))
         )
     if kind == "event":
         # "meeting"/"appointment" alone also describe a task reminder and a browser booking, neither of which
@@ -359,6 +371,10 @@ def action_call(
     Recorded for calls that ran and for declined ones, mirroring ``browser_clicks`` for #407."""
     kind = kind_of(tool)
     if kind not in KINDS or not (ran or declined):
+        return None
+    if isinstance(res, dict) and (res.get("handed_off") or res.get("try_run")):
+        # prepared for the user or only noted in a try run: nothing was sent or written, so it is
+        # neither proof the action happened nor that it was refused (#495 review)
         return None
     targets = check.get("targets") if isinstance(check, dict) else None
     return {
@@ -663,6 +679,8 @@ def _action_note(
     claim_text: str,
     turn_calls: list[dict],
     history_complete: bool,
+    *,
+    passive: bool = False,
 ) -> str:
     """The correction for an action claim after selecting evidence for its kind and named target.
 
@@ -674,6 +692,21 @@ def _action_note(
         # A targetless claim could refer to any completed action. A later
         # declined call is not enough evidence to contradict it.
         return ""
+    if not target:
+        # An empty target matches every recorded call of the kind, so it may only use them when the
+        # sentence unambiguously names that kind ("I sent the email", "the email was sent") or this
+        # turn actually tried it ("I sent it." right after a declined send). Otherwise the chat-verb
+        # and shared-verb guards are skipped and a true reply gets corrected: "Those are the two
+        # replies I sent." turns after a declined email, "That's the whole summary I wrote." after a
+        # declined file write (#495 review).
+        if passive:
+            owns = _owns_passive_claim(kind, claim_text) and bool(
+                _KIND_NOUNS[kind].search(claim_text) or _names_action(kind, claim_text)
+            )
+        else:
+            owns = _owns_claim(kind, claim_text)
+        if not owns and not _turn_names(kind, claim_text, target, turn_calls):
+            return ""
     matches = [call for call in same if _matches_action_target(target, call)]
     if target and not matches and not has_success:
         # A declined call may name only its transient target; it is still evidence the named action was not made.
@@ -777,7 +810,8 @@ def _unmade_action_claim_note(
         )
         if passive and (
             note := _action_note(
-                kind, _claimed_action_target(claim, kind), calls, claim, turn_calls, history_complete
+                kind, _claimed_action_target(claim, kind), calls, claim, turn_calls, history_complete,
+                passive=True,
             )
         ):
             return note

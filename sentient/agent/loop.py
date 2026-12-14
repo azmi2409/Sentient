@@ -370,18 +370,33 @@ def action_call_history(rows: list[dict], registry) -> list[dict]:
         if call is None:
             continue
         raw = str(row.get("content") or "")
+        body = raw.lstrip()
         try:
             # a stored result can carry text after the JSON: the loop appends the outcome note when the
             # read-back disagrees (#386), and long results get a cut marker. Decode the leading JSON and
             # judge what follows on its own.
-            res, end = json.JSONDecoder().raw_decode(raw.lstrip())
+            res, end = json.JSONDecoder().raw_decode(body)
         except (TypeError, ValueError):
+            # a result cut mid-JSON does not decode: preserve an explicit outcome flag that appears
+            # before the cut, and treat the rest as unknown, not a failure (#495 review)
             res, end = {}, 0
-        tail = raw.lstrip()[end:].strip()
+            if match := re.search(r'"ok"\s*:\s*(true|false)\b', body):
+                res["ok"] = match.group(1) == "true"
+            if match := re.search(r'"error"\s*:\s*"((?:[^"\\]|\\.)*)"', body):
+                with contextlib.suppress(ValueError):
+                    res["error"] = json.loads(f'"{match.group(1)}"')
+            if re.search(r'"declined"\s*:\s*true\b', body):
+                res["declined"] = True
+        if isinstance(res, dict) and (rule_levels.is_handed_off(res) or res.get("try_run")):
+            continue  # prepared or noted, never done: neither proof it happened nor that it was refused
+        tail = body[end:].strip()
+        cut_json = end == 0 and "[Result cut:" in body
         # an appended outcome note means the read-back said it did not work: never a success later. A cut
         # marker ("[Result cut: ...]") says nothing about the outcome and stays a success, so a true reply
-        # is never corrected for it.
-        noted_failure = bool(tail) and not tail.startswith("[Result")
+        # is never corrected for it; the note can also follow the cut marker, so it is checked on its own.
+        noted_failure = "[Sentient checked afterwards" in tail or (
+            bool(tail) and not tail.startswith("[Result") and not cut_json
+        )
         declined = isinstance(res, dict) and bool(res.get("declined"))
         err = _error_text(res)
         call.update(

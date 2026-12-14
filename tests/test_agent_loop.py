@@ -590,6 +590,39 @@ def test_action_correction_round_two_review_cases():
     ) == ""
 
 
+def test_action_correction_round_three_review_cases():
+    """Round-3 review cases (#495): empty-target claims, negations, and a memory save."""
+    declined_email = [_action_call("email", declined=True, ok=False, targets=["a@x.com"])]
+    declined_file = [_action_call("file", declined=True, ok=False, targets=["plan.md"])]
+    # 1. a claim with no target does not borrow an old declined call of the kind: the chat-verb and
+    # shared-verb guards still apply, so these true replies stand
+    assert outcomes.unmade_action_note("Those are the two replies I sent.", [], declined_email) == ""
+    assert outcomes.unmade_action_note(
+        "Nothing further happened beyond the two replies I actually sent.", [], declined_email
+    ) == ""
+    assert outcomes.unmade_action_note("That's the whole summary I wrote.", [], declined_file) == ""
+    # ...but a claim that names the kind still uses the recorded call, and so does a targetless
+    # claim in the turn that actually tried it
+    assert outcomes.unmade_action_note("I sent the email.", [], declined_email) == \
+        "I didn't send the email: you declined, so nothing changed."
+    assert outcomes.unmade_action_note("The email was sent.", [], declined_email) == \
+        "I didn't send the email: you declined, so nothing changed."
+    assert outcomes.unmade_action_note("I sent it.", declined_email) == \
+        "I didn't send the email: you declined, so nothing changed."
+    # 2. "no"/"none"/"zero" negate, and a dot inside a word does not break the look-back
+    assert outcomes.unmade_action_note("No email was sent.", [], declined_email) == ""
+    assert outcomes.unmade_action_note("Zero emails were sent.", [], declined_email) == ""
+    assert outcomes.unmade_action_note("No summary was written.", [], declined_file) == ""
+    assert outcomes.unmade_action_note(
+        'nothing about "Node.js 3.5 setup" exists or was saved.', [], declined_file
+    ) == ""
+    # 3. "saved to memory" is a memory claim, not a file claim (#526 overlap)
+    assert outcomes.unmade_action_note("I've saved to memory that your balcony faces west.", []) == ""
+    assert outcomes.unmade_action_note(
+        "I've saved to memory that your balcony faces west.", [], declined_file
+    ) == ""
+
+
 def test_action_call_history_server_refusal_is_definite_not_uncertain():
     """A definite server refusal from an earlier turn reads "couldn't send", not "couldn't confirm" (#495 review)."""
     from types import SimpleNamespace
@@ -743,6 +776,48 @@ def test_action_call_history_reads_leading_json_and_outcome_notes():
     # a false claim about the noted call is corrected, not hidden by the fake success
     assert outcomes.unmade_action_note("I turned on the lights.", [], history) == \
         "I couldn't run the home action, so nothing changed."
+
+
+def test_action_call_history_skips_handed_off_and_try_run_and_reads_cut_results():
+    """Handed-off and try-run results are not successes, and a cut result is unknown, not a failure.
+
+    A "Hand it to me" or try-run call sent/wrote nothing, so it must not protect a later false
+    "I sent the email" (#495 review). A result cut mid-JSON does not decode: it stays on the
+    success side so a true reply is never corrected for it, unless an explicit ``"ok": false``
+    appears before the cut.
+    """
+    from types import SimpleNamespace
+
+    class FakeRegistry:
+        def get(self, name):
+            tools = {"gmail_send": SimpleNamespace(outcome="email", name="gmail_send")}
+            return tools.get(name)
+
+    def history_of(content):
+        return action_call_history(
+            [
+                {"role": "assistant", "tool_calls": [tool_call("gmail_send", to="a@x.com")]},
+                {"role": "tool", "tool_call_id": "call_gmail_send", "content": content},
+            ],
+            FakeRegistry(),
+        )
+
+    assert history_of('{"handed_off": true, "to": "a@x.com"}') == []
+    assert history_of('{"try_run": true, "to": "a@x.com"}') == []
+    # so a false claim after a handed-off send is corrected, not hidden by a fake success
+    assert outcomes.unmade_action_note(
+        "I sent the email to Arjun.", [], history_of('{"handed_off": true, "to": "arjun@example.com"}')
+    ) == "I didn't send the email, so nothing changed."
+    # the same skip at run time, when a call is handed off or noted while it waits
+    tool = SimpleNamespace(outcome="email", name="gmail_send")
+    for res in ({"handed_off": True}, {"try_run": True}):
+        assert outcomes.action_call(
+            tool, {"to": "a@x.com"}, res, ran=True, declined=False, is_error=False, err=None, check=None
+        ) is None
+    cut = '\n\n[Result cut: this is only the first 40 of 900 characters.]'
+    assert history_of('{"ok": true, "sent": ["a@x.com"], "body": "long' + cut)[0]["ok"] is True
+    assert history_of('{"sent": ["a@x.com"], "body": "long' + cut)[0]["ok"] is True
+    assert history_of('{"ok": false, "body": "long' + cut)[0]["ok"] is False
 
 
 async def test_resumed_segment_rebuilds_action_history_from_the_whole_checkpoint(config, isolated_home):
