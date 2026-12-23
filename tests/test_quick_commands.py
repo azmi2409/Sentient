@@ -306,17 +306,26 @@ async def test_cancel_by_chat(config, isolated_home):
 
 
 async def test_the_model_can_use_the_same_tools(config, isolated_home):
+    # A date the test computes, not a fixed one: a reminder in the past is
+    # refused ("That time has already passed."), which broke this test once
+    # 2026-12-01 went by.
+    reminder_at = (datetime.now(IST) + timedelta(days=30)).replace(hour=10, minute=0, second=0, microsecond=0)
+    if reminder_at <= datetime.now(IST):
+        reminder_at += timedelta(days=1)
+    at = reminder_at.strftime("%Y-%m-%d %H:%M")
+    spoken = f"on the {reminder_at.day} of {reminder_at.strftime('%B')} at 10"
+
     llm = FakeProvider(replies=[
-        [{"id": "c1", "name": "set_reminder", "arguments": {"message": "call the bank", "at": "2026-12-01 10:00"}}],
+        [{"id": "c1", "name": "set_reminder", "arguments": {"message": "call the bank", "at": at}}],
         "Done, I'll remind you.",
     ])
     s = await _app(config, isolated_home, llm)
     try:
         sid = await s.store.create_session(channel="desktop")
-        events = await _turn(s, sid, "remind me on the first of December at 10 to call the bank")
+        events = await _turn(s, sid, f"remind me {spoken} to call the bank")
         assert any(isinstance(e, ToolResultEvent) and not e.is_error for e in events)
         item = (await s.reminders.list())[0]
-        assert item["source"] == "chat" and item["fire_at"] == "2026-12-01T04:30:00+00:00"  # 10:00 in Kolkata
+        assert item["source"] == "chat" and item["fire_at"] == reminder_at.astimezone(UTC).isoformat()  # 10:00 in Kolkata
     finally:
         await s.stop()
 
